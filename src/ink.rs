@@ -80,7 +80,6 @@ pub(crate) enum HistoryEntry {
 #[derive(Default)]
 pub struct Ink {
     pub strokes: Vec<Stroke>,
-    pub suppressed: HashSet<String>,
     pub hidden: HashSet<Id>,
     pub(crate) branch: Option<usize>,
     pub(crate) undo_stack: Vec<HistoryEntry>,
@@ -93,14 +92,6 @@ pub struct Ink {
 }
 
 impl Ink {
-    pub fn visible(&self) -> impl Iterator<Item = &Stroke> {
-        self.strokes.iter().filter(|s| {
-            !s.pdf
-                .as_ref()
-                .is_some_and(|p| self.suppressed.contains(&p.id))
-        })
-    }
-
     pub(crate) fn restore(history: Vec<HistoryEntry>, cursor: usize) -> Self {
         let mut ink = Self::default();
         ink.redo_stack = history.into_iter().rev().collect();
@@ -254,7 +245,7 @@ impl Ink {
             return set;
         }
         let max_row = (total_pages - 1) / cols;
-        for stroke in self.visible() {
+        for stroke in &self.strokes {
             if stroke.points.is_empty() {
                 continue;
             }
@@ -294,7 +285,7 @@ impl Ink {
         c.scale(v.z, v.z);
 
         c.set_line_cap(gtk::cairo::LineCap::Round);
-        for stroke in self.visible() {
+        for stroke in &self.strokes {
             if stroke.points.is_empty()
                 || stroke.max_x < vis_min_x
                 || stroke.min_x > vis_max_x

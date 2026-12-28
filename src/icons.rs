@@ -3,7 +3,6 @@ use std::{cell::Cell, f64::consts::PI, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
-    Sync,
     Export,
     Hand,
     Pen,
@@ -46,18 +45,6 @@ pub fn icon_widget(kind: IconKind, size: i32) -> (gtk::DrawingArea, Rc<Cell<Icon
         cr.set_line_width(1.65);
 
         match state_draw.get() {
-            IconKind::Sync => {
-                for _ in 0..2 {
-                    cr.move_to(3., 7.);
-                    cr.curve_to(5., 2., 12., 1., 17., 7.);
-                    cr.move_to(17., 3.);
-                    cr.line_to(17., 7.);
-                    cr.line_to(13., 7.);
-                    let _ = cr.stroke();
-                    cr.translate(20., 20.);
-                    cr.rotate(PI);
-                }
-            }
             IconKind::Export => {
                 cr.move_to(10., 2.);
                 cr.line_to(10., 13.);

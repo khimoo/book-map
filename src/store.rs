@@ -10,7 +10,6 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct Store {
-    pub sync_dir: std::path::PathBuf,
     db: Connection,
     _lock: File,
     cursor: usize,
@@ -66,7 +65,6 @@ impl Store {
         let ink = Ink::restore(history, cursor);
         Ok((
             Self {
-                sync_dir: stem.with_extension("sync"),
                 db,
                 _lock: lock,
                 cursor,

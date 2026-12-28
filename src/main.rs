@@ -7,7 +7,6 @@ mod map;
 mod minimap;
 mod pdf;
 mod store;
-mod sync;
 
 use gtk::{cairo, gdk, glib, prelude::*};
 use icons::{IconKind, icon_widget, spinner_widget};
@@ -322,19 +321,10 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1)
     });
-    let (store, mut ink) = store::Store::open(path_ref, renderer.pages).unwrap_or_else(|e| {
+    let (store, ink) = store::Store::open(path_ref, renderer.pages).unwrap_or_else(|e| {
         eprintln!("ノートを開けませんでした。{e}");
         std::process::exit(1)
     });
-    let (current, renderer) = match sync::load(&store.sync_dir, &source, &mut ink) {
-        Ok(Some((current, r, _))) => (current, r),
-        Ok(None) => (source.clone(), renderer),
-        Err(e) => {
-            eprintln!("{e}");
-            (source.clone(), renderer)
-        }
-    };
-    let current = Rc::new(RefCell::new(current));
     let store = Rc::new(RefCell::new(store));
     let ink = Rc::new(RefCell::new(ink));
     let model = Rc::new(RefCell::new(Map::new(renderer)));
@@ -348,7 +338,6 @@ fn main() {
             model.clone(),
             doc_name.clone(),
             source.clone(),
-            current.clone(),
             store.clone(),
             ink.clone(),
         )
@@ -373,7 +362,6 @@ fn build_window(
     m: Rc<RefCell<Map>>,
     doc_name: String,
     source: export::Source,
-    current: Rc<RefCell<export::Source>>,
     store: Rc<RefCell<store::Store>>,
     ink: Rc<RefCell<Ink>>,
 ) {
@@ -630,17 +618,7 @@ fn build_window(
     bottom_dock.append(&make_separator());
     let (export_btn, _, _) = make_icon_button(IconKind::Export, 17, "PDFを書き出す");
     bottom_dock.append(&export_btn);
-    export::attach(&export_btn, &win, ink.clone(), current.clone());
-    let (sync_btn, _, _) = make_icon_button(IconKind::Sync, 17, "QUADERNOと同期");
-    bottom_dock.append(&sync_btn);
-    sync::Session {
-        store: store.clone(),
-        ink: ink.clone(),
-        model: m.clone(),
-        original: source,
-        current,
-    }
-    .attach(&sync_btn, &win);
+    export::attach(&export_btn, &win, ink.clone(), source);
 
     overlay.add_overlay(&bottom_dock);
 
@@ -754,10 +732,7 @@ fn build_window(
         save,
         #[strong]
         ink,
-        move |window| {
-            if !window.is_sensitive() {
-                return glib::Propagation::Stop;
-            }
+        move |_| {
             ink.borrow_mut().end_stroke();
             if save() {
                 glib::Propagation::Proceed

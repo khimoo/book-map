@@ -23,8 +23,7 @@ fn profile() -> Result<CString, String> {
 
 #[derive(Clone)]
 pub struct Source {
-    pub path: PathBuf,
-    pub original: PathBuf,
+    path: PathBuf,
     modified: std::time::SystemTime,
 }
 impl Source {
@@ -32,11 +31,10 @@ impl Source {
         let path = path.canonicalize()?;
         Ok(Self {
             modified: path.metadata()?.modified()?,
-            original: path.clone(),
             path,
         })
     }
-    pub fn save(
+    fn save(
         &self,
         dest: &Path,
         ink: &[crate::ink::Stroke],
@@ -58,14 +56,14 @@ pub fn attach(
     button: &gtk::Button,
     window: &gtk::ApplicationWindow,
     ink: Rc<RefCell<Ink>>,
-    source: Rc<RefCell<Source>>,
+    source: Source,
 ) {
     button.connect_clicked(glib::clone!(
         #[weak]
         window,
         move |button| {
             let ink = ink.clone();
-            let source = source.borrow().clone();
+            let source = source.clone();
             let hold = window.application().unwrap().hold();
             button.set_sensitive(false);
             let button = button.clone();
@@ -92,11 +90,12 @@ async fn choose(
 ) -> Result<(), String> {
     let strokes: Vec<_> = ink
         .borrow()
-        .visible()
+        .strokes
+        .iter()
         .filter(|s| s.pdf.is_some())
         .cloned()
         .collect();
-    if strokes.is_empty() && source.original == source.path {
+    if strokes.is_empty() {
         return Err("下の「PDF」を選んでページに書き込んでください。".into());
     }
     let choice = gtk::AlertDialog::builder()
@@ -112,7 +111,7 @@ async fn choose(
         return Ok(());
     }
     let name = source
-        .original
+        .path
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy();
