@@ -12,9 +12,9 @@
 - 机では Library の PDF を読み込みます。QUADERNO の書き込みは Reading が PDF を更新すると反映されます。
 
 ```sh
-nix develop -c cargo run
-nix develop -c cargo run -- --desk ~/Reading/Library/本/本.pdf
-nix develop -c cargo run -- ~/Reading/Desks/別の机.json
+nix run .
+nix run . -- --desk ~/Reading/Library/本/本.pdf
+nix run . -- ~/Reading/Desks/別の机.json
 ```
 
 ## 1冊の全ページを見渡す
@@ -22,7 +22,7 @@ nix develop -c cargo run -- ~/Reading/Desks/別の机.json
 PDF を1つだけ引数に渡すと従来の手書きビューアを開きます。手書きと編集履歴はこの PC に保存します。以下の操作はこのビューア専用です。
 
 ```sh
-nix develop -c cargo run -- /path/to/book.pdf
+nix run . -- /path/to/book.pdf
 ```
 
 - ホイールでポインターを中心に拡大・縮小し、ドラッグで移動します。ページをダブルクリックすると、そのページが画面いっぱいに広がります。
@@ -62,3 +62,10 @@ QUADERNO の `PC-Exchange` フォルダーとの同期は廃止しました。�
 2. 同じフォルダーにあるその名前のPDFを、別の場所へコピーして開きます。最後に同期した時点の、端末の線と PC のPDFペンの線の両方が入っています。
 
 最後の同期より後に端末で書いた線は、端末の `PC-Exchange` にある `BookMap-….pdf` にだけ残っています。
+
+## 開発
+
+```sh
+nix develop -c cargo test
+nix build
+```
