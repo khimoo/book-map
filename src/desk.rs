@@ -31,8 +31,20 @@ impl Place {
     /// Takes the desk out of `args`. Returns it with the path of its file.
     fn open(root: &Path, args: &mut Vec<PathBuf>) -> Result<(Self, PathBuf), String> {
         let library = root.join("Library");
-        if let Some(file) = args.first().and_then(|p| folder_desk(p)) {
+        let library = library.canonicalize().unwrap_or(library);
+        let explicit = args.first().and_then(|p| folder_desk(p));
+        let default = root.join("Desks/机").join(FOLDER_DESK);
+        let file = if explicit.is_some() {
             args.remove(0);
+            explicit
+        } else if !args.first().is_some_and(|p| is_desk(&library, p))
+            && default.try_exists().map_err(|e| e.to_string())?
+        {
+            Some(default)
+        } else {
+            None
+        };
+        if let Some(file) = file {
             let root = root.canonicalize().map_err(|e| e.to_string())?;
             let file = std::path::absolute(file).map_err(|e| e.to_string())?;
             let folder = file.parent().unwrap().canonicalize();
@@ -49,7 +61,7 @@ impl Place {
             }
             let place = Self {
                 root,
-                library: library.canonicalize().unwrap_or(library),
+                library,
                 folder: Some(folder),
             };
             return Ok((place, file));
@@ -988,6 +1000,25 @@ mod tests {
         assert!(open(&root, &["Library/本"]).is_ok());
         symlink(root.join("../外/秘密.md"), desk.join(".bookmap.json")).unwrap();
         assert!(open(&root, &["Desks/卒論"]).is_err());
+    }
+    #[test]
+    fn migrated_desk_takes_precedence_unless_another_desk_is_requested() {
+        let (_tmp, root) = vault();
+        let default = root.join("Desks/机/.bookmap.json");
+        fs::create_dir(default.parent().unwrap()).unwrap();
+        fs::write(root.join("Desks/机.json"), "{}").unwrap();
+        assert_eq!(open(&root, &[]).unwrap().1, root.join("Desks/机.json"));
+        fs::write(&default, "{}").unwrap();
+        assert_eq!(open(&root, &[]).unwrap().1, default);
+        assert_eq!(open(&root, &["Library/本/本.pdf"]).unwrap().1, default);
+        assert_eq!(
+            open(&root, &["Desks/机.json"]).unwrap().1,
+            root.join("Desks/机.json")
+        );
+        assert_eq!(
+            open(&root, &["Desks/卒論"]).unwrap().1,
+            root.join("Desks/卒論/.bookmap.json")
+        );
     }
     #[test]
     fn library_desks_keep_their_format() {
