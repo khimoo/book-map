@@ -28,23 +28,10 @@ struct Place {
     folder: Option<PathBuf>,
 }
 impl Place {
-    /// Takes the desk out of `args`. Returns it with the path of its file.
-    fn open(root: &Path, args: &mut Vec<PathBuf>) -> Result<(Self, PathBuf), String> {
-        let library = root.join("Library");
-        let library = library.canonicalize().unwrap_or(library);
-        let explicit = args.first().and_then(|p| folder_desk(p));
-        let default = root.join("Desks/机").join(FOLDER_DESK);
-        let file = if explicit.is_some() {
-            args.remove(0);
-            explicit
-        } else if !args.first().is_some_and(|p| is_desk(&library, p))
-            && default.try_exists().map_err(|e| e.to_string())?
-        {
-            Some(default)
-        } else {
-            None
-        };
-        if let Some(file) = file {
+    /// Returns the desk at `path` with the path of its file.
+    fn open(root: &Path, path: &Path) -> Result<(Self, PathBuf), String> {
+        let library = library(root);
+        if let Some(file) = folder_desk(path) {
             let root = root.canonicalize().map_err(|e| e.to_string())?;
             let file = std::path::absolute(file).map_err(|e| e.to_string())?;
             let folder = file.parent().unwrap().canonicalize();
@@ -66,20 +53,14 @@ impl Place {
             };
             return Ok((place, file));
         }
-        let desks = root.join("Desks");
-        fs::create_dir_all(&desks).map_err(|e| e.to_string())?;
+        fs::create_dir_all(root.join("Desks")).map_err(|e| e.to_string())?;
         let library = library.canonicalize().map_err(|e| e.to_string())?;
-        let file = if args.first().is_some_and(|p| is_desk(&library, p)) {
-            args.remove(0)
-        } else {
-            desks.join("机.json")
-        };
         let place = Self {
             root: root.canonicalize().map_err(|e| e.to_string())?,
             library,
             folder: None,
         };
-        Ok((place, file))
+        Ok((place, path.into()))
     }
 }
 
@@ -219,6 +200,15 @@ fn ext(p: &Path) -> String {
         .to_lowercase()
 }
 
+fn library(root: &Path) -> PathBuf {
+    let library = root.join("Library");
+    library.canonicalize().unwrap_or(library)
+}
+/// Takes the desk out of `args`, if they start with one. The rest are files to add.
+fn take_desk(root: &Path, args: &mut Vec<PathBuf>) -> Option<PathBuf> {
+    let first = args.first()?;
+    (folder_desk(first).is_some() || is_desk(&library(root), first)).then(|| args.remove(0))
+}
 /// The desk file, if `path` is a folder or the desk file of one.
 fn folder_desk(path: &Path) -> Option<PathBuf> {
     if path.is_dir() {
@@ -653,6 +643,73 @@ fn drag(widget: &impl IsA<gtk::Widget>, desk: &Shared, index: Option<usize>) {
     });
     widget.add_controller(g);
 }
+/// A desk as it was read from the disk.
+struct Opened {
+    place: Place,
+    file: PathBuf,
+    base: Option<Vec<u8>>,
+    layout: Layout,
+}
+impl Opened {
+    fn read(root: &Path, desk: &Path) -> Result<Self, String> {
+        let (place, file) = Place::open(root, desk)?;
+        let base = match fs::read(&file) {
+            Ok(v) => Some(v),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        let layout: Layout = match &base {
+            Some(v) => serde_json::from_slice(v).map_err(|e| e.to_string())?,
+            None => Layout {
+                cx: WIDTH / 2.,
+                cy: HEIGHT / 2.,
+                zoom: 1.,
+                height: HEIGHT,
+                cards: vec![],
+            },
+        };
+        if !(0.18..=3.).contains(&layout.zoom) || !(HEIGHT..=1400.).contains(&layout.height) {
+            return Err("倍率が不正です".into());
+        }
+        Ok(Self {
+            place,
+            file,
+            base,
+            layout,
+        })
+    }
+}
+/// Asks for a folder until one opens as a desk. Returns None if the user cancels.
+async fn choose(root: &Path) -> Result<Option<Opened>, glib::Error> {
+    let chooser = gtk::FileDialog::builder()
+        .title("机にするフォルダを選ぶ")
+        .accept_label("開く")
+        .initial_folder(&gio::File::for_path(root.join("Desks")))
+        .build();
+    loop {
+        let folder = match chooser.select_folder_future(None::<&gtk::Window>).await {
+            Ok(folder) => folder,
+            Err(e) if e.matches(gtk::DialogError::Dismissed) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let opened = folder
+            .path()
+            .ok_or_else(|| "この PC のフォルダを選んでください".into())
+            .and_then(|path| Opened::read(root, &path.join(FOLDER_DESK)));
+        match opened {
+            Ok(desk) => return Ok(Some(desk)),
+            Err(error) => {
+                let alert = gtk::AlertDialog::builder()
+                    .message("机を開けませんでした")
+                    .detail(error)
+                    .buttons(["選び直す"])
+                    .build();
+                // Closing the message also leads back to the chooser.
+                let _ = alert.choose_future(None::<&gtk::Window>).await;
+            }
+        }
+    }
+}
 pub fn run(mut args: Vec<PathBuf>) -> Result<(), String> {
     let root = PathBuf::from(std::env::var_os("BOOK_MAP_ROOT").unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap())
@@ -662,217 +719,229 @@ pub fn run(mut args: Vec<PathBuf>) -> Result<(), String> {
     if args.first().is_some_and(|v| v == Path::new("--desk")) {
         args.remove(0);
     }
-    let (place, file) = Place::open(&root, &mut args)?;
-    let base = match fs::read(&file) {
-        Ok(v) => Some(v),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.to_string()),
-    };
-    let layout: Layout = match &base {
-        Some(v) => serde_json::from_slice(v).map_err(|e| e.to_string())?,
-        None => Layout {
-            cx: WIDTH / 2.,
-            cy: HEIGHT / 2.,
-            zoom: 1.,
-            height: HEIGHT,
-            cards: vec![],
-        },
-    };
-    if !(0.18..=3.).contains(&layout.zoom) || !(HEIGHT..=1400.).contains(&layout.height) {
-        return Err("倍率が不正です".into());
-    }
+    let desk = take_desk(&root, &mut args)
+        .map(|path| Opened::read(&root, &path))
+        .transpose()?;
     let app = gtk::Application::builder()
         .application_id("local.bookmap.Desk")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
+    let start = Cell::new(Some((desk, args)));
+    let failure = Rc::new(RefCell::new(None));
+    let failed = failure.clone();
     app.connect_activate(move |app| {
-        crate::load_css();
-        let name = place.folder.as_ref().and_then(|f| f.file_name());
-        let name = name.map_or_else(
-            || crate::doc_title_from_path(&file),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        let win = gtk::ApplicationWindow::builder()
-            .application(app)
-            .title(format!("{name} — Book Map"))
-            .default_width(1360)
-            .default_height(910)
-            .css_classes(["book-map-window"])
-            .build();
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        bar.set_visible(false);
-        win.set_titlebar(Some(&bar));
-        let overlay = gtk::Overlay::new();
-        win.set_child(Some(&overlay));
-        let canvas = gtk::DrawingArea::new();
-        overlay.set_child(Some(&canvas));
-        let fixed = gtk::Fixed::new();
-        fixed.set_overflow(gtk::Overflow::Hidden);
-        overlay.add_overlay(&fixed);
-        let notice = gtk::Label::builder()
-            .halign(gtk::Align::Center)
-            .valign(gtk::Align::Start)
-            .margin_top(16)
-            .css_classes(["floating-surface", "doc-pill", "doc-title"])
-            .visible(false)
-            .build();
-        overlay.add_overlay(&notice);
-        let d = Rc::new(Desk {
-            place: place.clone(),
-            file: RefCell::new(file.clone()),
-            base: RefCell::new(base.clone()),
-            layout: RefCell::new(layout.clone()),
-            fixed,
-            canvas,
-            notice,
-            changed: Cell::new(false),
-        });
-        d.rebuild();
-        for path in &args {
-            d.add(path.clone(), None)
+        let Some((desk, files)) = start.take() else {
+            return;
+        };
+        if let Some(desk) = desk {
+            return show(app, desk, &files);
         }
-        let dock = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(4)
-            .halign(gtk::Align::Center)
-            .valign(gtk::Align::End)
-            .margin_bottom(12)
-            .css_classes(["floating-surface"])
-            .build();
-        let add = button("list-add-symbolic", "資料を並べる（Ctrl+O）");
-        let fit = button("zoom-fit-best-symbolic", "机全体を表示（0）");
-        let full = button("view-fullscreen-symbolic", "全画面（F11）");
-        dock.append(&add);
-        dock.append(&fit);
-        dock.append(&full);
-        overlay.add_overlay(&dock);
-        let weak = win.downgrade();
-        full.connect_clicked(move |_| {
-            if let Some(w) = weak.upgrade() {
-                if w.is_fullscreen() {
-                    w.unfullscreen()
-                } else {
-                    w.fullscreen()
-                }
+        let (app, root, failed) = (app.clone(), root.clone(), failed.clone());
+        // Without a window or a hold, the application ends before the future starts.
+        let hold = app.hold();
+        glib::spawn_future_local(async move {
+            let _hold = hold;
+            match choose(&root).await {
+                Ok(Some(desk)) => show(&app, desk, &files),
+                Ok(None) => {}
+                Err(e) => *failed.borrow_mut() = Some(e.to_string()),
             }
         });
-        let desk = d.clone();
-        fit.connect_clicked(move |_| desk.fit());
-        let desk = d.clone();
-        let weak = win.downgrade();
-        add.connect_clicked(move |_| {
-            let desk = desk.clone();
-            let chooser = gtk::FileDialog::builder()
-                .title("資料を並べる")
-                .initial_folder(&gio::File::for_path(
-                    desk.place.folder.as_ref().unwrap_or(&desk.place.library),
-                ))
-                .build();
-            chooser.open_multiple(
-                weak.upgrade().as_ref(),
-                None::<&gio::Cancellable>,
-                move |r| {
-                    if let Ok(list) = r {
-                        for f in list.iter::<gio::File>().flatten() {
-                            if let Some(path) = f.path() {
-                                desk.add(path, None)
-                            }
-                        }
-                    }
-                },
-            );
-        });
-        let keys = gtk::EventControllerKey::new();
-        keys.connect_key_pressed(move |_, k, _, mods| {
-            match k {
-                gdk::Key::o if mods.contains(gdk::ModifierType::CONTROL_MASK) => add.emit_clicked(),
-                gdk::Key::_0 => fit.emit_clicked(),
-                gdk::Key::F11 => full.emit_clicked(),
-                _ => return glib::Propagation::Proceed,
-            }
-            glib::Propagation::Stop
-        });
-        win.add_controller(keys);
-        drag(&d.fixed, &d, None);
-        // Scroll events may omit the pointer position on X11.
-        let pointer = Rc::new(Cell::new(None));
-        let motion = gtk::EventControllerMotion::new();
-        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let pos = pointer.clone();
-        motion.connect_enter(move |_, x, y| pos.set(Some((x, y))));
-        let pos = pointer.clone();
-        motion.connect_motion(move |_, x, y| pos.set(Some((x, y))));
-        d.fixed.add_controller(motion);
-        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-        let weak = Rc::downgrade(&d);
-        wheel.connect_scroll(move |_, _, dy| {
-            if let Some(d) = weak.upgrade() {
-                let (x, y) = pointer.get().unwrap_or_else(|| {
-                    (d.canvas.width() as f64 / 2., d.canvas.height() as f64 / 2.)
-                });
-                d.edit(|l| {
-                    let z = (l.zoom * (-dy * 0.115).exp()).clamp(0.18, 3.);
-                    l.cx += (x - d.canvas.width() as f64 / 2.) * (1. / l.zoom - 1. / z);
-                    l.cy += (y - d.canvas.height() as f64 / 2.) * (1. / l.zoom - 1. / z);
-                    l.zoom = z;
-                })
-            }
-            glib::Propagation::Stop
-        });
-        d.fixed.add_controller(wheel);
-        let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
-        let weak = Rc::downgrade(&d);
-        drop.connect_drop(move |_, value, x, y| {
-            let (Some(d), Ok(list)) = (weak.upgrade(), value.get::<gdk::FileList>()) else {
-                return false;
-            };
-            let (mut u, v) = {
-                let l = d.layout.borrow();
-                (
-                    l.cx + (x - d.canvas.width() as f64 / 2.) / l.zoom - WIDTH / 2.,
-                    l.cy + (y - d.canvas.height() as f64 / 2.) / l.zoom - 35.,
-                )
-            };
-            for f in list.files() {
-                if let Some(path) = f.path() {
-                    d.add(path, Some((u, v)));
-                    u += WIDTH + GAP
-                }
-            }
-            true
-        });
-        d.fixed.add_controller(drop);
-        let weak = Rc::downgrade(&d);
-        glib::timeout_add_local(std::time::Duration::from_millis(900), move || {
-            let Some(d) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if let Err(e) = d.save() {
-                d.message(&e)
-            }
-            glib::ControlFlow::Continue
-        });
-        if !args.is_empty() {
-            let desk = d.clone();
-            win.add_tick_callback(move |w, _| {
-                if w.width() < 2 {
-                    return glib::ControlFlow::Continue;
-                }
-                desk.fit();
-                glib::ControlFlow::Break
-            });
-        }
-        win.connect_close_request(move |_| {
-            if let Err(e) = d.save() {
-                d.message(&e);
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        win.present();
     });
     app.run_with_args::<&str>(&[]);
-    Ok(())
+    failure.take().map_or(Ok(()), Err)
+}
+fn show(app: &gtk::Application, desk: Opened, files: &[PathBuf]) {
+    let Opened {
+        place,
+        file,
+        base,
+        layout,
+    } = desk;
+    crate::load_css();
+    let name = place.folder.as_ref().and_then(|f| f.file_name());
+    let name = name.map_or_else(
+        || crate::doc_title_from_path(&file),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let win = gtk::ApplicationWindow::builder()
+        .application(app)
+        .title(format!("{name} — Book Map"))
+        .default_width(1360)
+        .default_height(910)
+        .css_classes(["book-map-window"])
+        .build();
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    bar.set_visible(false);
+    win.set_titlebar(Some(&bar));
+    let overlay = gtk::Overlay::new();
+    win.set_child(Some(&overlay));
+    let canvas = gtk::DrawingArea::new();
+    overlay.set_child(Some(&canvas));
+    let fixed = gtk::Fixed::new();
+    fixed.set_overflow(gtk::Overflow::Hidden);
+    overlay.add_overlay(&fixed);
+    let notice = gtk::Label::builder()
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Start)
+        .margin_top(16)
+        .css_classes(["floating-surface", "doc-pill", "doc-title"])
+        .visible(false)
+        .build();
+    overlay.add_overlay(&notice);
+    let d = Rc::new(Desk {
+        place,
+        file: RefCell::new(file),
+        base: RefCell::new(base),
+        layout: RefCell::new(layout),
+        fixed,
+        canvas,
+        notice,
+        changed: Cell::new(false),
+    });
+    d.rebuild();
+    for path in files {
+        d.add(path.clone(), None)
+    }
+    let dock = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(4)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::End)
+        .margin_bottom(12)
+        .css_classes(["floating-surface"])
+        .build();
+    let add = button("list-add-symbolic", "資料を並べる（Ctrl+O）");
+    let fit = button("zoom-fit-best-symbolic", "机全体を表示（0）");
+    let full = button("view-fullscreen-symbolic", "全画面（F11）");
+    dock.append(&add);
+    dock.append(&fit);
+    dock.append(&full);
+    overlay.add_overlay(&dock);
+    let weak = win.downgrade();
+    full.connect_clicked(move |_| {
+        if let Some(w) = weak.upgrade() {
+            if w.is_fullscreen() {
+                w.unfullscreen()
+            } else {
+                w.fullscreen()
+            }
+        }
+    });
+    let desk = d.clone();
+    fit.connect_clicked(move |_| desk.fit());
+    let desk = d.clone();
+    let weak = win.downgrade();
+    add.connect_clicked(move |_| {
+        let desk = desk.clone();
+        let chooser = gtk::FileDialog::builder()
+            .title("資料を並べる")
+            .initial_folder(&gio::File::for_path(
+                desk.place.folder.as_ref().unwrap_or(&desk.place.library),
+            ))
+            .build();
+        chooser.open_multiple(
+            weak.upgrade().as_ref(),
+            None::<&gio::Cancellable>,
+            move |r| {
+                if let Ok(list) = r {
+                    for f in list.iter::<gio::File>().flatten() {
+                        if let Some(path) = f.path() {
+                            desk.add(path, None)
+                        }
+                    }
+                }
+            },
+        );
+    });
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |_, k, _, mods| {
+        match k {
+            gdk::Key::o if mods.contains(gdk::ModifierType::CONTROL_MASK) => add.emit_clicked(),
+            gdk::Key::_0 => fit.emit_clicked(),
+            gdk::Key::F11 => full.emit_clicked(),
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    });
+    win.add_controller(keys);
+    drag(&d.fixed, &d, None);
+    // Scroll events may omit the pointer position on X11.
+    let pointer = Rc::new(Cell::new(None));
+    let motion = gtk::EventControllerMotion::new();
+    motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let pos = pointer.clone();
+    motion.connect_enter(move |_, x, y| pos.set(Some((x, y))));
+    let pos = pointer.clone();
+    motion.connect_motion(move |_, x, y| pos.set(Some((x, y))));
+    d.fixed.add_controller(motion);
+    let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    let weak = Rc::downgrade(&d);
+    wheel.connect_scroll(move |_, _, dy| {
+        if let Some(d) = weak.upgrade() {
+            let (x, y) = pointer
+                .get()
+                .unwrap_or_else(|| (d.canvas.width() as f64 / 2., d.canvas.height() as f64 / 2.));
+            d.edit(|l| {
+                let z = (l.zoom * (-dy * 0.115).exp()).clamp(0.18, 3.);
+                l.cx += (x - d.canvas.width() as f64 / 2.) * (1. / l.zoom - 1. / z);
+                l.cy += (y - d.canvas.height() as f64 / 2.) * (1. / l.zoom - 1. / z);
+                l.zoom = z;
+            })
+        }
+        glib::Propagation::Stop
+    });
+    d.fixed.add_controller(wheel);
+    let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+    let weak = Rc::downgrade(&d);
+    drop.connect_drop(move |_, value, x, y| {
+        let (Some(d), Ok(list)) = (weak.upgrade(), value.get::<gdk::FileList>()) else {
+            return false;
+        };
+        let (mut u, v) = {
+            let l = d.layout.borrow();
+            (
+                l.cx + (x - d.canvas.width() as f64 / 2.) / l.zoom - WIDTH / 2.,
+                l.cy + (y - d.canvas.height() as f64 / 2.) / l.zoom - 35.,
+            )
+        };
+        for f in list.files() {
+            if let Some(path) = f.path() {
+                d.add(path, Some((u, v)));
+                u += WIDTH + GAP
+            }
+        }
+        true
+    });
+    d.fixed.add_controller(drop);
+    let weak = Rc::downgrade(&d);
+    glib::timeout_add_local(std::time::Duration::from_millis(900), move || {
+        let Some(d) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if let Err(e) = d.save() {
+            d.message(&e)
+        }
+        glib::ControlFlow::Continue
+    });
+    if !files.is_empty() {
+        let desk = d.clone();
+        win.add_tick_callback(move |w, _| {
+            if w.width() < 2 {
+                return glib::ControlFlow::Continue;
+            }
+            desk.fit();
+            glib::ControlFlow::Break
+        });
+    }
+    win.connect_close_request(move |_| {
+        if let Err(e) = d.save() {
+            d.message(&e);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    win.present();
 }
 
 #[cfg(test)]
@@ -905,8 +974,8 @@ mod tests {
         }
         (tmp, root)
     }
-    fn open(root: &Path, args: &[&str]) -> Result<(Place, PathBuf), String> {
-        Place::open(root, &mut args.iter().map(|a| root.join(a)).collect())
+    fn open(root: &Path, desk: &str) -> Result<(Place, PathBuf), String> {
+        Place::open(root, &root.join(desk))
     }
     fn json(source: &Source) -> serde_json::Value {
         serde_json::to_value(source).unwrap()
@@ -914,7 +983,7 @@ mod tests {
     #[test]
     fn folder_desk_keeps_its_files_when_it_moves() {
         let (_tmp, root) = vault();
-        let (place, file) = open(&root, &["Desks/卒論"]).unwrap();
+        let (place, file) = open(&root, "Desks/卒論").unwrap();
         assert_eq!(file, root.join("Desks/卒論/.bookmap.json"));
         let saved = [
             ("Desks/卒論/訳.md", "desk", "訳.md"),
@@ -929,7 +998,7 @@ mod tests {
             saved
         });
         fs::rename(root.join("Desks/卒論"), root.join("完成")).unwrap();
-        let (place, _) = open(&root, &["完成/.bookmap.json"]).unwrap();
+        let (place, _) = open(&root, "完成/.bookmap.json").unwrap();
         for (saved, path) in saved.into_iter().zip([
             "完成/訳.md",
             "完成/図/a.png",
@@ -944,7 +1013,7 @@ mod tests {
     fn folder_desk_stays_in_the_visible_vault() {
         use std::os::unix::fs::symlink;
         let (_tmp, root) = vault();
-        let (place, _) = open(&root, &["Desks/卒論"]).unwrap();
+        let (place, _) = open(&root, "Desks/卒論").unwrap();
         let desk = root.join("Desks/卒論");
         for (link, to) in [
             ("外.md", "../外/秘密.md"),
@@ -995,30 +1064,42 @@ mod tests {
         assert_eq!(linked.resolve(&place), Some(book));
 
         for path in ["", "../外", "外", ".obsidian", "Desks/../../外"] {
-            assert!(open(&root, &[path]).is_err(), "{path}");
+            assert!(open(&root, path).is_err(), "{path}");
         }
-        assert!(open(&root, &["Library/本"]).is_ok());
+        assert!(open(&root, "Library/本").is_ok());
         symlink(root.join("../外/秘密.md"), desk.join(".bookmap.json")).unwrap();
-        assert!(open(&root, &["Desks/卒論"]).is_err());
+        assert!(open(&root, "Desks/卒論").is_err());
     }
     #[test]
-    fn migrated_desk_takes_precedence_unless_another_desk_is_requested() {
+    fn only_a_named_desk_opens_without_a_choice() {
         let (_tmp, root) = vault();
-        let default = root.join("Desks/机/.bookmap.json");
-        fs::create_dir(default.parent().unwrap()).unwrap();
-        fs::write(root.join("Desks/机.json"), "{}").unwrap();
-        assert_eq!(open(&root, &[]).unwrap().1, root.join("Desks/机.json"));
-        fs::write(&default, "{}").unwrap();
-        assert_eq!(open(&root, &[]).unwrap().1, default);
-        assert_eq!(open(&root, &["Library/本/本.pdf"]).unwrap().1, default);
-        assert_eq!(
-            open(&root, &["Desks/机.json"]).unwrap().1,
-            root.join("Desks/机.json")
-        );
-        assert_eq!(
-            open(&root, &["Desks/卒論"]).unwrap().1,
-            root.join("Desks/卒論/.bookmap.json")
-        );
+        fs::create_dir(root.join("Desks/机")).unwrap();
+        for desk in ["Desks/机.json", "Desks/机/.bookmap.json"] {
+            fs::write(root.join(desk), "{}").unwrap();
+        }
+        let book = "Library/本/本.pdf";
+        for (args, desk, files) in [
+            (vec![], None, vec![]),
+            (vec![book], None, vec![book]),
+            (
+                vec!["Library/a.json", book],
+                None,
+                vec!["Library/a.json", book],
+            ),
+            (vec!["Desks/卒論", book], Some("Desks/卒論"), vec![book]),
+            (
+                vec!["Desks/机.json", book],
+                Some("Desks/机.json"),
+                vec![book],
+            ),
+            (vec!["Desks/新.json"], Some("Desks/新.json"), vec![]),
+        ] {
+            let paths = |v: &[&str]| v.iter().map(|p| root.join(p)).collect::<Vec<_>>();
+            let mut rest = paths(&args);
+            let taken = take_desk(&root, &mut rest);
+            assert_eq!(taken, desk.map(|d| root.join(d)), "{args:?}");
+            assert_eq!(rest, paths(&files), "{args:?}");
+        }
     }
     #[test]
     fn library_desks_keep_their_format() {
@@ -1044,19 +1125,15 @@ mod tests {
         assert_eq!(serde_json::to_string_pretty(&layout).unwrap(), old);
 
         let book = root.join("Library/本/本.pdf");
-        for (args, file) in [
-            (vec![], "Desks/机.json"),
-            (vec!["Library/本/本.pdf"], "Desks/机.json"),
-            (vec!["Desks/別の机.json"], "Desks/別の机.json"),
-        ] {
-            let (place, path) = open(&root, &args).unwrap();
-            assert_eq!(path, root.join(file));
+        for desk in ["Desks/机.json", "Desks/別の机.json"] {
+            let (place, path) = open(&root, desk).unwrap();
+            assert_eq!(path, root.join(desk));
             assert_eq!(layout.cards[0].source.resolve(&place), Some(book.clone()));
             assert_eq!(Source::new(&place, &book).unwrap(), layout.cards[0].source);
             assert!(Source::new(&place, &root.join("attachments/図.png")).is_err());
         }
         // The same cards still open after the file is moved into a folder.
-        let (place, _) = open(&root, &["Desks/卒論"]).unwrap();
+        let (place, _) = open(&root, "Desks/卒論").unwrap();
         assert_eq!(layout.cards[0].source.resolve(&place), Some(book));
 
         let unknown = r#"{"base":"cloud","relative":"本/本.pdf"}"#;
@@ -1069,10 +1146,10 @@ mod tests {
             ("Desks/卒論", Some(root.join("Desks/卒論"))),
             ("Desks/机.json", None),
         ] {
-            let (_, file) = open(&root, &[desk]).unwrap();
+            let (_, file) = open(&root, desk).unwrap();
             let copy = copy_of(&file);
             assert_ne!(copy, file);
-            let (place, reopened) = open(&root, &[copy.to_str().unwrap()]).unwrap();
+            let (place, reopened) = open(&root, copy.to_str().unwrap()).unwrap();
             assert_eq!((place.folder, reopened), (folder, copy));
         }
     }
